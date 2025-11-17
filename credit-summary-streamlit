@@ -1,0 +1,118 @@
+import streamlit as st
+import pandas as pd
+import pytesseract
+from PIL import Image
+import io
+import fitz  # PyMuPDF for PDF handling
+from openpyxl import Workbook
+from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.chart import PieChart, Reference
+
+# OCR from image
+def extract_text_from_image(image_bytes):
+    image = Image.open(io.BytesIO(image_bytes))
+    text = pytesseract.image_to_string(image, lang='eng')
+    return text
+
+# OCR from PDF
+def extract_text_from_pdf(pdf_bytes):
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    text = ""
+    for page in doc:
+        text += page.get_text()
+    return text
+
+# Parse transactions
+def parse_transactions(text):
+    lines = [line.strip() for line in text.split('\n') if line.strip()]
+    transactions = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3:
+            date = parts[0]
+            amount = None
+            merchant = " ".join(parts[1:])
+            for p in reversed(parts):
+                try:
+                    amount = float(p.replace(',', '').replace('$', ''))
+                    merchant = " ".join(parts[1:parts.index(p)])
+                    break
+                except ValueError:
+                    continue
+            if amount:
+                transactions.append({"Date": date, "Merchant": merchant, "Amount": amount})
+    return pd.DataFrame(transactions)
+
+# Classify category
+def classify_category(merchant):
+    merchant_lower = merchant.lower()
+    if any(word in merchant_lower for word in ["supermarket", "grocery", "food"]):
+        return "Food"
+    elif any(word in merchant_lower for word in ["fuel", "gas", "station"]):
+        return "Fuel"
+    elif any(word in merchant_lower for word in ["cinema", "movie", "entertainment"]):
+        return "Entertainment"
+    elif any(word in merchant_lower for word in ["electric", "water", "bill"]):
+        return "Bills"
+    else:
+        return "Other"
+
+# Streamlit UI
+st.title("סיכום אשראי חודשי - ניתוח והפקת דוח")
+
+uploaded_file = st.file_uploader("העלה סריקה של סיכום האשראי (PDF או תמונה)", type=["pdf", "png", "jpg", "jpeg"])
+
+if uploaded_file:
+    if uploaded_file.type == "application/pdf":
+        text = extract_text_from_pdf(uploaded_file.read())
+    else:
+        text = extract_text_from_image(uploaded_file.read())
+
+    st.subheader("טקסט מזוהה:")
+    st.text(text)
+
+    df = parse_transactions(text)
+    if not df.empty:
+        df['Category'] = df['Merchant'].apply(classify_category)
+
+        st.subheader("טבלה מסווגת:")
+        st.dataframe(df)
+
+        # Create Excel file
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Transactions"
+
+        headers = list(df.columns)
+        ws.append(headers)
+        for row in df.itertuples(index=False):
+            ws.append(list(row))
+
+        tab = Table(displayName="TransTable", ref=f"A1:D{len(df)+1}")
+        style = TableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
+        tab.tableStyleInfo = style
+        ws.add_table(tab)
+
+        category_counts = df.groupby('Category')['Amount'].sum().reset_index()
+        chart = PieChart()
+        data_ref = Reference(ws, min_col=3, min_row=2, max_row=len(df)+1)
+        labels_ref = Reference(ws, min_col=4, min_row=2, max_row=len(df)+1)
+        chart.add_data(data_ref, titles_from_data=False)
+        chart.set_categories(labels_ref)
+        chart.title = "Expenses by Category"
+        ws.add_chart(chart, "F2")
+
+        excel_buffer = io.BytesIO()
+        wb.save(excel_buffer)
+        excel_buffer.seek(0)
+
+        st.download_button(
+            label="הורד דוח Excel",
+            data=excel_buffer,
+            file_name="credit_summary.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+
+        st.success("הדוח מוכן להורדה!")
+    else:
+        st.error("לא נמצאו עסקאות בטקסט המזוהה.")
